@@ -1,18 +1,18 @@
-"""Threaded waiting spinner usable as a context manager.
+"""Threaded waiting-spinner usable as a context manager.
 
-A TTY stream gets an animated braille spinner that redraws in place; on
-non-TTY streams (CI, captured output, log files) every update degrades to a
-plain line so nothing is lost and the output stays readable.
+When the target stream is a TTY a braille-frame spinner is animated; on
+non-TTY streams (CI, log files, captured tests) the spinner degrades to a
+line for each update so output stays readable.
 
 Typical use::
 
-    from clikit import Spinner
+    from clikit.spinner import Spinner
 
-    with Spinner("fetching data") as spinner:
-        for page in pages:
-            spinner.update(f"fetching data: page {page}")
-    # the animated line is cleared on exit; call spinner.write_line() for
-    # lines that should stay above the spinner while it runs.
+    console = Console()
+    with Spinner("loading data", console=console):
+        load_data()
+    # on success → console.success("loading data")
+    # on error   → console.error("loading data")  and the exception propagates
 """
 
 from __future__ import annotations
@@ -21,19 +21,25 @@ import contextlib
 import itertools
 import sys
 import threading
-import time
+from collections.abc import Iterator
 from types import TracebackType
-from typing import IO
+from typing import IO, Self
+
+from .console import Console
 
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 FRAME_INTERVAL = 0.08
 
+# LIFO stack of active spinners. ``prompt._ask`` pauses the top-most one
+# so interactive prompts (e.g. release-difference confirm) are not
+# overdrawn by the spinner's redraw loop. Manipulated only from the
+# thread that entered/exits the spinner context.
+_active_spinners: list[Spinner] = []
 
-def _isatty(stream: IO[str]) -> bool:
-    try:
-        return bool(stream.isatty())
-    except (AttributeError, ValueError):  # pragma: no cover - exotic streams
-        return False
+
+def get_active_spinner() -> Spinner | None:
+    """Return the most recently entered spinner, or None."""
+    return _active_spinners[-1] if _active_spinners else None
 
 
 class Spinner:
@@ -42,10 +48,12 @@ class Spinner:
     Args:
         message:  text shown next to the spinner.
         stream:   output stream; defaults to :data:`sys.stderr`.
-        enabled:  force on/off. ``None`` (default) animates only when
-                  ``stream`` is a TTY; when disabled every ``update()``
-                  prints its own line instead.
-        interval: seconds between animation frames.
+        console:  optional :class:`Console` used to print a final
+                  success/error line on exit. If omitted, no final line
+                  is written.
+        enabled:  force on/off. When ``None`` (default), the spinner
+                  animates only if ``stream`` is a TTY.
+        interval: seconds between frame updates.
     """
 
     def __init__(
@@ -53,14 +61,22 @@ class Spinner:
         message: str = "",
         *,
         stream: IO[str] | None = None,
+        console: Console | None = None,
         enabled: bool | None = None,
         interval: float = FRAME_INTERVAL,
     ) -> None:
         self._message = message
-        self._stream: IO[str] = sys.stderr if stream is None else stream
+        self._stream: IO[str] = stream if stream is not None else sys.stderr
+        self._console = console
         self._interval = interval
-        self._enabled = _isatty(self._stream) if enabled is None else enabled
+        if enabled is None:
+            try:
+                enabled = bool(self._stream.isatty())
+            except (AttributeError, ValueError):
+                enabled = False
+        self._enabled = enabled
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -90,7 +106,7 @@ class Spinner:
 
     def start(self) -> None:
         """Begin animating (idempotent)."""
-        if self._thread is not None:
+        if self in _active_spinners:
             return
         if self._enabled:
             self._stop.clear()
@@ -99,7 +115,9 @@ class Spinner:
         elif self._message:
             self._write(f"{self._message}\n")
 
-    def __enter__(self) -> Spinner:
+        _active_spinners.append(self)
+
+    def __enter__(self) -> Self:
         self.start()
         return self
 
@@ -110,9 +128,36 @@ class Spinner:
         exc_tb: TracebackType | None,
     ) -> None:
         self.close()
+        if self._console is not None:
+            if exc_type is None:
+                self._console.success(self._message)
+            else:
+                self._console.error(self._message)
+
+    @contextlib.contextmanager
+    def pause(self) -> Iterator[None]:
+        """Suspend the spinner's draw loop for the duration of the block.
+
+        Used by interactive prompts so the prompt text isn't immediately
+        overwritten by the next animation frame. Safe to call when the
+        spinner is disabled (non-TTY) — degrades to a no-op.
+        """
+        if not self._enabled or self._thread is None:
+            yield
+            return
+        self._paused.set()
+        # Clear the current spinner line so the prompt starts on a clean row.
+        self._stream.write("\r\x1b[K")
+        self._stream.flush()
+        try:
+            yield
+        finally:
+            self._paused.clear()
 
     def close(self) -> None:
         """Stop animating and erase the spinner line (idempotent)."""
+        with contextlib.suppress(ValueError):
+            _active_spinners.remove(self)
         self._stop.set()
         thread, self._thread = self._thread, None
         if thread is None:
@@ -136,7 +181,6 @@ class Spinner:
             if self._stop.is_set():
                 return
             with self._lock:
-                message = self._message
-                self._stream.write(f"\r{frame} {message}\x1b[K")
-                self._stream.flush()
-            time.sleep(self._interval)
+                if not self._paused.is_set():
+                    self._write(f"\r{frame} {self._message}\x1b[K")
+            self._stop.wait(self._interval)

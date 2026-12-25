@@ -1,0 +1,17 @@
+[project]
+name = "clikit"
+version = "0.1.0"
+description = "Shared Python CLI framework"
+requires-python = ">=3.12"
+dependencies = [
+    "prompt-toolkit>=3.0.53,<4",
+    "rich>=13.9",
+]
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["clikit"]
+package-dir = {clikit = "."}
