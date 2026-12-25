@@ -37,7 +37,7 @@ def expand_vars(text: str, variables: Mapping[str, str] | None = None) -> str:
 
     # Pattern for ${VAR:-default} and ${VAR:?error}
     def replace_var(match):
-        var_expr = match.group(1)
+        var_expr = match.group(1) or match.group(2)
         match var_expr:
             case expr if ":-" in expr:  # ${VAR:-default}
                 var_name, default = expr.split(":-", 1)
@@ -52,15 +52,32 @@ def expand_vars(text: str, variables: Mapping[str, str] | None = None) -> str:
 
             case _:
                 # Simple ${VAR} or $VAR
-                return variables.get(var_expr, f"${{{var_expr}}}")  # Keep original if not found
+                return variables.get(var_expr, match.group(0))
 
-    # Replace ${VAR}, ${VAR:-default}, ${VAR:?error}
-    text = re.sub(r"\$\{([^}]+)\}", replace_var, text)
+    # Never reinterpret dollar signs supplied by a replacement (e.g. a password).
+    return re.sub(r"\$\{([^}]+)\}|\$(\w+)", replace_var, text)
 
-    # Replace simple $VAR (word characters only)
-    text = re.sub(r"\$(\w+)", lambda m: variables.get(m.group(1), m.group(0)), text)
 
-    return text
+def expand_values(data: Any, *, variables: Mapping[str, str] | None = None, expand_user: bool = False) -> Any:
+    """Expand string values after parsing, preserving mapping keys and scalar types."""
+    def visit(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: visit(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, str):
+            expanded = expand_vars(value, variables)
+            return os.path.expanduser(expanded) if expand_user else expanded
+        return value
+
+    return visit(data)
+
+
+def save_yaml_file(path: Path, data: Mapping[str, Any]) -> None:
+    """Write plain YAML without Python-specific object tags."""
+    text = yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
 def resolve_reference_path(path: str, root_data: dict[str, Any]) -> Any:
@@ -100,7 +117,7 @@ def resolve_reference_path(path: str, root_data: dict[str, Any]) -> Any:
 INLINE_REFERENCE_PATTERN = re.compile(r"\$\{&([^}]+)\}")
 
 
-def resolve_references(data: Any, root_data: dict[str, Any], *, strict: bool = True) -> Any:
+def resolve_references(data: Any, root_data: dict[str, Any], *, strict: bool = True, literal_keys: tuple[str, ...] = ()) -> Any:
     """
     Recursively resolve all reference values in configuration data.
 
@@ -109,6 +126,7 @@ def resolve_references(data: Any, root_data: dict[str, Any], *, strict: bool = T
     Args:
         data: Configuration data to process (dict, list, or scalar)
         root_data: Root configuration dictionary for resolving references
+        literal_keys: Mapping keys whose values must not be interpreted as references.
 
     Returns:
         Configuration data with all references resolved
@@ -121,12 +139,14 @@ def resolve_references(data: Any, root_data: dict[str, Any], *, strict: bool = T
         result = {}
         for key, value in data.items():
             resolved_key = resolve_references(key, root_data, strict=strict) if isinstance(key, str) else key
-            result[resolved_key] = resolve_references(value, root_data, strict=strict)
+            result[resolved_key] = value if key in literal_keys else resolve_references(
+                value, root_data, strict=strict, literal_keys=literal_keys
+            )
         return result
 
     elif isinstance(data, list):
         # Recursively process list items
-        return [resolve_references(item, root_data, strict=strict) for item in data]
+        return [resolve_references(item, root_data, strict=strict, literal_keys=literal_keys) for item in data]
 
     elif isinstance(data, str):
         # Check if this is a reference string
@@ -231,7 +251,7 @@ def deep_merge_dicts(
     return result
 
 
-def load_yaml_file(path: Path, *, variables: Mapping[str, str] | None = None) -> dict[str, Any]:
+def load_yaml_file(path: Path, *, variables: Mapping[str, str] | None = None, expand_variables: bool = True) -> dict[str, Any]:
     """Load and parse YAML file with environment variable expansion"""
 
     # Validate file exists and format
@@ -246,8 +266,8 @@ def load_yaml_file(path: Path, *, variables: Mapping[str, str] | None = None) ->
         # Read the whole file content
         text = path.read_text(encoding="utf-8")
 
-        # Expand environment variables
-        text = expand_vars(text, variables)
+        if expand_variables:
+            text = expand_vars(text, variables)
 
         # Load YAML file
         data = yaml.safe_load(text)
@@ -264,12 +284,15 @@ def load_yaml_file(path: Path, *, variables: Mapping[str, str] | None = None) ->
     return data
 
 
-def absolutize_file_references(data: Any, base_dir: Path) -> Any:
+def absolutize_file_references(data: Any, base_dir: Path, *, literal_keys: tuple[str, ...] = ()) -> Any:
     """Resolve @file paths before merging fragments from different directories."""
     if isinstance(data, dict):
-        return {key: absolutize_file_references(value, base_dir) for key, value in data.items()}
+        return {
+            key: value if key in literal_keys else absolutize_file_references(value, base_dir, literal_keys=literal_keys)
+            for key, value in data.items()
+        }
     if isinstance(data, list):
-        return [absolutize_file_references(item, base_dir) for item in data]
+        return [absolutize_file_references(item, base_dir, literal_keys=literal_keys) for item in data]
     if isinstance(data, str) and data.startswith("@"):
         reference = data[1:]
         if reference and not os.path.isabs(reference):
@@ -315,20 +338,31 @@ def process_imports(
     *,
     variables: Mapping[str, str] | None = None,
     source_sections: tuple[str, ...] = (),
+    expand_variables: bool = True,
+    literal_keys: tuple[str, ...] = (),
 ) -> Any:
     """Recursively replace ``import`` directives with the referenced YAML content."""
+    def recurse(value: Any, directory: Path = base_dir, stack: tuple[Path, ...] = import_stack) -> Any:
+        return process_imports(
+            value, directory, stack, variables=variables, source_sections=source_sections,
+            expand_variables=expand_variables, literal_keys=literal_keys,
+        )
+
+    def resolve(value: dict[str, Any]) -> dict[str, Any]:
+        return resolve_references(value, value, strict=False, literal_keys=literal_keys)
+
     if isinstance(data, list):
-        return [process_imports(item, base_dir, import_stack, variables=variables, source_sections=source_sections) for item in data]
+        return [recurse(item) for item in data]
     if not isinstance(data, dict):
         return data
 
     local = {
-        key: process_imports(value, base_dir, import_stack, variables=variables, source_sections=source_sections)
+        key: value if key in literal_keys else recurse(value)
         for key, value in data.items()
         if key != "import"
     }
     if "import" not in data:
-        return resolve_references(local, local, strict=False)
+        return resolve(local)
 
     import_value = data["import"]
     is_list = isinstance(import_value, list)
@@ -349,15 +383,14 @@ def process_imports(
             raise ConfigValidationError(f"Circular import detected: {chain}")
 
         logger.info("Importing YAML configuration: %s", imported_path)
-        imported = absolutize_file_references(load_yaml_file(imported_path, variables=variables), imported_path.parent)
-        imported = process_imports(
-            imported, imported_path.parent, (*import_stack, imported_path), variables=variables, source_sections=source_sections
-        )
+        imported = load_yaml_file(imported_path, variables=variables, expand_variables=expand_variables)
+        imported = absolutize_file_references(imported, imported_path.parent, literal_keys=literal_keys)
+        imported = recurse(imported, imported_path.parent, (*import_stack, imported_path))
         documents.append(_annotate_sources(imported, imported_path, source_sections, overwrite=True))
 
     imported_data = _group_imported_documents(documents) if is_list else documents[0]
     if not local:
-        return resolve_references(imported_data, imported_data, strict=False)
+        return resolve(imported_data)
     if not is_list:
         # Nested list imports defer section merging; a scalar wrapper must append its overlay, not erase those fragments.
         for key, value in local.items():
@@ -365,25 +398,31 @@ def process_imports(
             if isinstance(value, dict) and isinstance(inherited, list) and inherited and all(isinstance(item, dict) for item in inherited):
                 local[key] = [*inherited, value]
         merged = deep_merge_dicts(imported_data, local)
-        return resolve_references(merged, merged, strict=False)
+        return resolve(merged)
 
     for key, value in local.items():
         if key not in imported_data:
             imported_data[key] = value
         else:
             imported_data[key].extend(value if isinstance(value, list) else [value])
-    return resolve_references(imported_data, imported_data, strict=False)
+    return resolve(imported_data)
 
 
-def load_yaml_with_imports(path: Path, *, variables: Mapping[str, str] | None = None, source_sections: tuple[str, ...] = ()) -> dict[str, Any]:
+def load_yaml_with_imports(
+    path: Path, *, variables: Mapping[str, str] | None = None, source_sections: tuple[str, ...] = (),
+    expand_variables: bool = True,
+    literal_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
     """Load one YAML file and recursively expand imports relative to each declaring file."""
     resolved_path = path.resolve()
     data = process_imports(
-        load_yaml_file(resolved_path, variables=variables),
+        load_yaml_file(resolved_path, variables=variables, expand_variables=expand_variables),
         resolved_path.parent,
         (resolved_path,),
         variables=variables,
         source_sections=source_sections,
+        expand_variables=expand_variables,
+        literal_keys=literal_keys,
     )
     return _annotate_sources(data, resolved_path, source_sections)
 
@@ -402,7 +441,7 @@ def merge_imported_sections(data: dict[str, Any], *, overrides: list[SectionOver
     return result
 
 
-def validate_file_references(data: Any, base_dir: Path, path_prefix: str = "") -> list[str]:
+def validate_file_references(data: Any, base_dir: Path, path_prefix: str = "", *, literal_keys: tuple[str, ...] = ()) -> list[str]:
     """
     Recursively validate all @file references in configuration data.
 
@@ -424,16 +463,16 @@ def validate_file_references(data: Any, base_dir: Path, path_prefix: str = "") -
 
         # Recursively check all values
         for key, value in data.items():
-            if key.startswith("__"):
+            if key in literal_keys or (isinstance(key, str) and key.startswith("__")):
                 continue  # Skip metadata fields
             new_prefix = f"{path_prefix}.{key}" if path_prefix else key
-            errors.extend(validate_file_references(value, current_base_dir, new_prefix))
+            errors.extend(validate_file_references(value, current_base_dir, new_prefix, literal_keys=literal_keys))
 
     elif isinstance(data, list):
         # Recursively check list items
         for idx, item in enumerate(data):
             new_prefix = f"{path_prefix}[{idx}]"
-            errors.extend(validate_file_references(item, base_dir, new_prefix))
+            errors.extend(validate_file_references(item, base_dir, new_prefix, literal_keys=literal_keys))
 
     elif isinstance(data, str):
         # Check if this is a file reference
@@ -461,14 +500,20 @@ class ConfigDocument:
 
 
 def load_config_document(
-    config_path: str | Path, *, variables: Mapping[str, str] | None = None, source_sections: tuple[str, ...] = ()
+    config_path: str | Path, *, variables: Mapping[str, str] | None = None, source_sections: tuple[str, ...] = (),
+    expand_variables: bool = True,
+    literal_keys: tuple[str, ...] = (),
 ) -> ConfigDocument:
     """Expand imports and references, merge sections, and validate referenced files."""
     path = Path(normalize_path(str(config_path)))
     overrides: list[SectionOverride] = []
-    data = merge_imported_sections(load_yaml_with_imports(path, variables=variables, source_sections=source_sections), overrides=overrides)
-    data = resolve_references(data, data)
-    errors = validate_file_references(data, path.parent)
+    raw = load_yaml_with_imports(
+        path, variables=variables, source_sections=source_sections,
+        expand_variables=expand_variables, literal_keys=literal_keys,
+    )
+    data = merge_imported_sections(raw, overrides=overrides)
+    data = resolve_references(data, data, literal_keys=literal_keys)
+    errors = validate_file_references(data, path.parent, literal_keys=literal_keys)
     if errors:
         raise ConfigValidationError("File reference validation failed:\n" + "\n".join(errors))
     return ConfigDocument(path=path, data=data, overrides=overrides)

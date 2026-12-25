@@ -6,6 +6,7 @@ from .loader import (
     SectionOverride,
     absolutize_file_references,
     deep_merge_dicts,
+    expand_values,
     expand_vars,
     load_config_document,
     load_yaml_file,
@@ -15,6 +16,7 @@ from .loader import (
     process_imports,
     resolve_reference_path,
     resolve_references,
+    save_yaml_file,
     validate_file_references,
 )
 
@@ -25,6 +27,7 @@ __all__ = [
     "SectionOverride",
     "absolutize_file_references",
     "deep_merge_dicts",
+    "expand_values",
     "expand_vars",
     "load_config_document",
     "load_yaml_file",
@@ -34,5 +37,6 @@ __all__ = [
     "process_imports",
     "resolve_reference_path",
     "resolve_references",
+    "save_yaml_file",
     "validate_file_references",
 ]

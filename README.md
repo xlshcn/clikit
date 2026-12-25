@@ -61,3 +61,13 @@ Catch `ConfigError` (including `ConfigValidationError`) for invalid documents
 and `FileNotFoundError` for missing YAML files. For custom validation, use
 `load_yaml_with_imports`, `merge_imported_sections` and `resolve_references`
 separately.
+
+For credentials or other untrusted strings, parse first with
+`load_config_document(path, expand_variables=False)`, apply any overrides,
+then call `expand_values(document.data, expand_user=True)`. This expands
+variables once in string values, preserving mapping keys and YAML types.
+Import paths still support variables. Use `load_yaml_file(path, expand_variables=False)`
+for plain manifests without imports or references. `save_yaml_file(path, data)`
+writes a mapping of plain YAML values.
+Pass `literal_keys=("password",)` to exclude those fields from reference
+resolution and file validation, including inside imported documents.

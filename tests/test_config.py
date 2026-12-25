@@ -48,3 +48,29 @@ def test_invalid_config(tmp_path, content, error):
     path.write_text(content)
     with pytest.raises(error):
         load_config_document(path)
+
+
+def test_deferred_expansion_preserves_literal_values(tmp_path):
+    from clikit.config import expand_values, load_yaml_file, save_yaml_file
+
+    raw = {"nested": ["${VALUE}", 123, True, "$UNKNOWN"], "$KEY": "${VALUE}"}
+    path = tmp_path / "nested/config.yaml"
+    save_yaml_file(path, raw)
+    assert load_yaml_file(path, expand_variables=False) == raw
+    root = tmp_path / "config.yaml"
+    root.write_text("import: $DIR/config.yaml\n")
+    variables = {"DIR": "nested", "VALUE": '@file: "text" # $KEY', "KEY": "ignored"}
+    doc = load_config_document(root, variables=variables, expand_variables=False)
+    assert doc.data == raw
+    expanded = expand_values(doc.data, variables=variables)
+    assert expanded == {"nested": [variables["VALUE"], 123, True, "$UNKNOWN"], "$KEY": variables["VALUE"]}
+    assert doc.data == raw
+
+
+@pytest.mark.parametrize("password", ["@missing", "&missing", "${&missing}"])
+def test_literal_keys_in_imported_documents(tmp_path, password):
+    (tmp_path / "source.yml").write_text(f'db:\n  password: "{password}"\n')
+    path = tmp_path / "config.yaml"
+    path.write_text("import: source.yml\n")
+    doc = load_config_document(path, literal_keys=("password",), expand_variables=False)
+    assert doc.data["db"]["password"] == password
