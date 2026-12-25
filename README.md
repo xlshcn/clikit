@@ -33,3 +33,31 @@ option groups. Pass extended node parameters such as `option_groups` and
 `processor` by keyword to preserve the original positional constructor.
 
 Run `uv run --with pytest pytest -q` for tests and `uv build --wheel` to package.
+
+## YAML configuration
+
+```python
+from clikit.config import load_config_document
+
+document = load_config_document("config.yaml", variables={"STAGE": "local"})
+print(document.path)
+for override in document.overrides:
+    print(override.path)
+```
+
+Read the merged mapping from `document.data`. Variables default to the process
+environment. An explicit mapping, even an empty one, replaces that environment
+for YAML expansion. Supported forms include `$VAR`, `${VAR}`, `${VAR:-default}`
+and `${VAR:?error}`.
+
+Use `import` with a relative YAML path or an ordered list of paths. Later
+mapping fragments override earlier values. The loader detects cycles, resolves
+quoted `"&section.key"` and inline `${&section.key}` references, and validates
+quoted `"@file"` paths relative to the declaring file. Pass
+`source_sections=("prompts",)` to attach `__config_dir` and `__config_file`
+to selected sections.
+
+Catch `ConfigError` (including `ConfigValidationError`) for invalid documents
+and `FileNotFoundError` for missing YAML files. For custom validation, use
+`load_yaml_with_imports`, `merge_imported_sections` and `resolve_references`
+separately.
