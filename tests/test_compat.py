@@ -4,7 +4,7 @@ from io import StringIO
 
 import pytest
 
-from clikit import CommandApplication, CommandNode, Option, Positional, Spinner, flag
+from clikit import CommandApplication, CommandNode, Option, Positional, Spinner, UsageError, flag
 from clikit.parser import CommandParser
 from clikit.spinner import get_active_spinner
 
@@ -48,3 +48,11 @@ def test_manual_spinner_and_context_manager():
     with spinner, spinner.pause():
         assert get_active_spinner() is spinner
     assert get_active_spinner() is None
+
+
+@pytest.mark.parametrize("token", ["--all=false", "--all=true", "--all=", "-a=0", "--no-all=false"])
+def test_switch_does_not_accept_a_value(token):
+    node = CommandNode("test", options=[flag("--all", "-a"), Option("--no-all", action="store_false", key="all")])
+    with pytest.raises(UsageError) as error:
+        CommandParser(node).parse([token])
+    assert error.value.kind == "unexpected_option_value"

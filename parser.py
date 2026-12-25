@@ -103,7 +103,7 @@ class CommandParser:
         for token in argv:
             if token == "--":
                 break
-            if self._option_base(token) in {"--help", "-h"}:
+            if token in {"--help", "-h"}:
                 return True
         return False
 
@@ -155,7 +155,9 @@ class CommandParser:
 
     def _scan_global_format(self, argv: list[str], ctx: CommandContext) -> None:
         for token in argv:
-            base = self._option_base(token)
+            if token == "--":
+                break
+            base = token
             if base in {"--json", "-j"}:
                 ctx.output_format = "json"
                 ctx.options["json"] = True
@@ -206,6 +208,14 @@ class CommandParser:
         ctx: CommandContext,
     ) -> int:
         option = resolved.option
+        if inline_value is not None and not option.takes_value:
+            raise UsageError(
+                f"Option {option.names[0]} does not take a value",
+                kind="unexpected_option_value",
+                command=ctx.path,
+                option=option.names[0],
+                help_command=help_command(self.prog, ctx.path),
+            )
         if option.action == "store_true":
             value: Any = True
             next_index = index + 1

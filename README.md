@@ -71,3 +71,8 @@ for plain manifests without imports or references. `save_yaml_file(path, data)`
 writes a mapping of plain YAML values.
 Pass `literal_keys=("password",)` to exclude those fields from reference
 resolution and file validation, including inside imported documents.
+
+Boolean switches take no value. Use `--all` to enable the switch and omit it
+to use its default. For explicit on/off forms use `boolean_option("--all")`
+and pass `--all` or `--no-all`. Attached values such as `--all=false` are
+rejected with `unexpected_option_value` and exit code 2.

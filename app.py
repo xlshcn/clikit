@@ -125,7 +125,9 @@ class CommandApplication:
 
     def _argv_has_json(self, argv: list[str]) -> bool:
         for token in argv:
-            if token in {"--json", "-j"} or token.startswith(("--json=", "-j=")):
+            if token == "--":
+                break
+            if token in {"--json", "-j"}:
                 return True
         return False
 
